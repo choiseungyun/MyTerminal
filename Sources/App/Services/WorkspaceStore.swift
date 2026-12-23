@@ -676,6 +676,34 @@ final class WorkspaceStore: ObservableObject {
                   tab.focusedPaneID != paneID else { return }
             tab.focusedPaneID = paneID
         }
+        pane.view.contextMenuItems = { [weak self] in self?.contextMenuItems(for: paneID) ?? [] }
         return pane
+    }
+
+    /// 터미널 우클릭 메뉴의 앱 항목. 메뉴 동작은 "현재 화면" 기준이므로 먼저 이 화면에 포커스를 준다.
+    private func contextMenuItems(for paneID: UUID) -> [NSMenuItem] {
+        guard let tab = tabs.first(where: { $0.root.contains(paneID) }),
+              let pane = tab.panes.first(where: { $0.id == paneID }) else { return [] }
+
+        func item(_ title: String, _ symbol: String, enabled: Bool = true, _ action: @escaping (WorkspaceStore) -> Void) -> NSMenuItem {
+            ActionMenuItem(title, symbol: symbol, enabled: enabled) { [weak self, weak tab] in
+                guard let self, let tab, tab.root.contains(paneID) else { return }
+                self.selectedTab = .terminal(tab.id)
+                tab.focusedPaneID = paneID
+                action(self)
+            }
+        }
+
+        let explainTitle = pane.view.selectedText() != nil ? "선택한 내용 AI 설명" : "화면 AI 설명"
+        return [
+            item(explainTitle, "sparkles") { $0.explainWithAI() },
+            .separator(),
+            item("좌우로 분할", "rectangle.split.2x1") { $0.splitCurrentPane(.horizontal) },
+            item("위아래로 분할", "rectangle.split.1x2") { $0.splitCurrentPane(.vertical) },
+            item("파일 패널 보이기·숨기기", "sidebar.right") { $0.toggleFilePanel() },
+            .separator(),
+            item("화면 지우기", "eraser") { $0.clearCurrentScreen() },
+            item(tab.leaves.count > 1 ? "화면 닫기" : "탭 닫기", "xmark.rectangle") { $0.closePane(paneID) },
+        ]
     }
 }

@@ -28,6 +28,8 @@ final class TerminalSurfaceView: NSView, NSTextInputClient {
     var onChildExited: ((_ exitCode: UInt32, _ runtimeMs: UInt64) -> Bool)?
     /// 셸 통합이 알려 주는 명령 하나의 종료 (종료 코드, 알 수 없으면 nil)
     var onCommandFinished: ((_ exitCode: Int?) -> Void)?
+    /// 우클릭 메뉴에서 복사·붙여넣기 아래에 붙일 앱 항목 (분할, AI 등). 메뉴를 열 때마다 불린다.
+    var contextMenuItems: (() -> [NSMenuItem])?
     /// 지금 이 화면을 담아야 하는 SwiftUI 컨테이너 (가장 최근에 만들어진 것).
     /// 분할 구조가 바뀌면 SwiftUI 가 새 컨테이너를 만든 뒤에도 사라질 옛 컨테이너를 한 번 더 갱신하는데,
     /// 그때 옛 컨테이너가 화면을 도로 가져가지 않도록 주인을 기록해 둔다.
@@ -431,8 +433,18 @@ final class TerminalSurfaceView: NSView, NSTextInputClient {
         sendMouseButton(GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_LEFT, event)
     }
     override func mouseUp(with event: NSEvent) { sendMouseButton(GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_LEFT, event) }
-    override func rightMouseDown(with event: NSEvent) { sendMouseButton(GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_RIGHT, event) }
-    override func rightMouseUp(with event: NSEvent) { sendMouseButton(GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_RIGHT, event) }
+    /// 우클릭: 엔진이 먼저 받는다. 엔진이 쓰지 않으면(마우스를 쓰는 프로그램이 아닐 때) AppKit 기본 처리로 넘겨
+    /// `menu(for:)` 의 컨텍스트 메뉴를 띄운다. 엔진은 이때 클릭한 단어를 선택해 둔다 (메뉴의 "복사" 대상).
+    /// super 를 부르지 않으면 메뉴가 뜨지 않는다. (회귀: 우클릭해도 메뉴가 안 나옴)
+    override func rightMouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        if sendMouseButton(GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_RIGHT, event) { return }
+        super.rightMouseDown(with: event)
+    }
+    override func rightMouseUp(with event: NSEvent) {
+        if sendMouseButton(GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_RIGHT, event) { return }
+        super.rightMouseUp(with: event)
+    }
     override func mouseMoved(with event: NSEvent) { sendMousePosition(event) }
     override func mouseDragged(with event: NSEvent) { sendMousePosition(event) }
     override func rightMouseDragged(with event: NSEvent) { sendMousePosition(event) }
@@ -450,14 +462,16 @@ final class TerminalSurfaceView: NSView, NSTextInputClient {
         ghostty_surface_mouse_scroll(surface, x, y, precise ? 1 : 0)
     }
 
+    /// 엔진에 마우스 버튼을 보낸다. 엔진이 이 입력을 썼으면 true.
+    @discardableResult
     private func sendMouseButton(
         _ state: ghostty_input_mouse_state_e,
         _ button: ghostty_input_mouse_button_e,
         _ event: NSEvent
-    ) {
-        guard let surface else { return }
+    ) -> Bool {
+        guard let surface else { return false }
         sendMousePosition(event)
-        _ = ghostty_surface_mouse_button(surface, state, button, Self.mods(event.modifierFlags))
+        return ghostty_surface_mouse_button(surface, state, button, Self.mods(event.modifierFlags))
     }
 
     private func sendMousePosition(_ event: NSEvent) {
@@ -465,6 +479,40 @@ final class TerminalSurfaceView: NSView, NSTextInputClient {
         let pos = convert(event.locationInWindow, from: nil)
         // Ghostty 좌표는 왼쪽 위가 원점이다.
         ghostty_surface_mouse_pos(surface, pos.x, frame.height - pos.y, Self.mods(event.modifierFlags))
+    }
+
+    // MARK: - 컨텍스트 메뉴 (우클릭, ⌃클릭)
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        switch event.type {
+        case .rightMouseDown:
+            break
+        case .leftMouseDown:
+            // ⌃클릭은 AppKit 이 mouseDown 보다 먼저 메뉴를 묻는다. 마우스를 쓰는 프로그램(tmux, vim 등)이
+            // 돌고 있으면 ⌃클릭을 그 프로그램에 넘기고, 아니면 우클릭처럼 엔진에 알린 뒤 메뉴를 띄운다.
+            guard event.modifierFlags.contains(.control), let surface,
+                  !ghostty_surface_mouse_captured(surface) else { return nil }
+            window?.makeFirstResponder(self)
+            sendMousePosition(event)
+            _ = ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_RIGHT, Self.mods(event.modifierFlags))
+        default:
+            return nil
+        }
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        if selectedText() != nil {
+            menu.addItem(ActionMenuItem("복사", symbol: "doc.on.doc") { [weak self] in self?.copy(nil) })
+        }
+        menu.addItem(ActionMenuItem("붙여넣기", symbol: "doc.on.clipboard") { [weak self] in self?.paste(nil) })
+        menu.addItem(ActionMenuItem("모두 선택", symbol: "selection.pin.in.out") { [weak self] in self?.selectAll(nil) })
+
+        let extra = contextMenuItems?() ?? []
+        if !extra.isEmpty {
+            menu.addItem(.separator())
+            extra.forEach(menu.addItem)
+        }
+        return menu
     }
 
     // MARK: - NSTextInputClient (IME)
@@ -525,4 +573,22 @@ final class TerminalSurfaceView: NSView, NSTextInputClient {
         let windowRect = convert(viewRect, to: nil)
         return window?.convertToScreen(windowRect) ?? windowRect
     }
+}
+
+/// 누르면 클로저를 실행하는 메뉴 항목 (컨텍스트 메뉴용)
+final class ActionMenuItem: NSMenuItem {
+    private let handler: () -> Void
+
+    init(_ title: String, symbol: String? = nil, enabled: Bool = true, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(run), keyEquivalent: "")
+        target = self
+        isEnabled = enabled
+        if let symbol { image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    @objc private func run() { handler() }
 }
